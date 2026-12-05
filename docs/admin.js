@@ -1,6 +1,15 @@
 
-const API_URL = "/api/donors/admin/all";
-const REQUEST_API_URL = "/api/requests/admin/all";
+import { db, auth } from "./firebase-config.js";
+import { adminLogout } from "./firebase-auth.js";
+
+import {
+    collection,
+    getDocs,
+    doc,
+    updateDoc
+} from "https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js";
+
+import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-auth.js";
 
 const donorTable = document.getElementById("donorTable");
 const totalDonors = document.getElementById("totalDonors");
@@ -21,7 +30,6 @@ const requestEmptyMessage = document.getElementById("requestEmptyMessage");
 let allDonors = [];
 let allRequests = [];
 
-// Prevent HTML injection
 function escapeHTML(value) {
     return String(value ?? "").replace(/[&<>"']/g, character => ({
         "&": "&amp;",
@@ -32,59 +40,62 @@ function escapeHTML(value) {
     })[character]);
 }
 
-// Load dashboard data
 async function loadDashboard() {
     statusMessage.textContent = "Loading donor records...";
-    donorTable.innerHTML = "";
-
     requestStatus.textContent = "Loading blood requests...";
-    requestTable.innerHTML = "";
 
     try {
-        const response = await fetch(API_URL);
+        const donorSnapshot = await getDocs(collection(db, "donors"));
 
-        if (!response.ok) {
-            throw new Error("Could not load donor records. Please log in again.");
-        }
-
-        const data = await response.json();
-
-        allDonors = data.donors || [];
+        allDonors = donorSnapshot.docs.map(item => ({
+            id: item.id,
+            ...item.data()
+        }));
 
         updateStatistics();
         renderDonors();
 
-        statusMessage.textContent =
-            "Successfully connected to BloodConnect backend.";
+        statusMessage.textContent = "Donor records loaded from Firebase.";
 
     } catch (error) {
-        statusMessage.textContent = error.message;
-        console.error("Donor dashboard error:", error);
+        statusMessage.textContent = "Could not load donors: " + error.message;
+        console.error(error);
     }
 
-    // Load blood requests separately
-    await loadRequests();
+    try {
+        const requestSnapshot = await getDocs(
+            collection(db, "blood_requests")
+        );
+
+        allRequests = requestSnapshot.docs.map(item => ({
+            id: item.id,
+            ...item.data()
+        }));
+
+        renderRequests();
+        requestStatus.textContent = "Blood requests loaded from Firebase.";
+
+    } catch (error) {
+        requestStatus.textContent =
+            "Could not load requests: " + error.message;
+        console.error(error);
+    }
 }
 
-// Update statistics
 function updateStatistics() {
     totalDonors.textContent = allDonors.length;
 
-    const groups = new Set(
+    totalGroups.textContent = new Set(
         allDonors.map(donor => donor.bloodGroup)
-    );
+    ).size;
 
-    const locations = new Set(
+    totalLocations.textContent = new Set(
         allDonors.map(donor =>
             String(donor.location || "").toLowerCase()
         )
-    );
-
-    totalGroups.textContent = groups.size;
-    totalLocations.textContent = locations.size;
+    ).size;
 }
 
-// Render donor table
 function renderDonors() {
     const search = searchInput.value.trim().toLowerCase();
     const blood = bloodFilter.value;
@@ -110,106 +121,50 @@ function renderDonors() {
 
     donorTable.innerHTML = filteredDonors.map(donor => {
         const status = donor.status || "Pending";
-        const statusClass = status.toLowerCase();
 
         let actionButtons = "";
 
         if (status === "Pending") {
             actionButtons = `
-                <button
-                    class="approve-btn"
-                    data-id="${Number(donor.id)}"
-                    data-status="Approved">
-                    Approve
-                </button>
+                <button class="approve-btn"
+                    data-id="${escapeHTML(donor.id)}"
+                    data-status="Approved">Approve</button>
 
-                <button
-                    class="reject-btn"
-                    data-id="${Number(donor.id)}"
-                    data-status="Deactivated">
-                    Reject
-                </button>
+                <button class="reject-btn"
+                    data-id="${escapeHTML(donor.id)}"
+                    data-status="Deactivated">Reject</button>
             `;
         } else if (status === "Approved") {
             actionButtons = `
-                <button
-                    class="reject-btn"
-                    data-id="${Number(donor.id)}"
-                    data-status="Deactivated">
-                    Deactivate
-                </button>
+                <button class="reject-btn"
+                    data-id="${escapeHTML(donor.id)}"
+                    data-status="Deactivated">Deactivate</button>
             `;
         } else if (status === "Deactivated") {
             actionButtons = `
-                <button
-                    class="approve-btn"
-                    data-id="${Number(donor.id)}"
-                    data-status="Approved">
-                    Reactivate
-                </button>
+                <button class="approve-btn"
+                    data-id="${escapeHTML(donor.id)}"
+                    data-status="Approved">Reactivate</button>
             `;
         }
 
         return `
             <tr>
-                <td>
-                    <span class="donor-name">
-                        ${escapeHTML(donor.name)}
-                    </span>
-                </td>
-
-                <td>
-                    <span class="blood-badge">
-                        ${escapeHTML(donor.bloodGroup)}
-                    </span>
-                </td>
-
+                <td><span class="donor-name">${escapeHTML(donor.name)}</span></td>
+                <td><span class="blood-badge">${escapeHTML(donor.bloodGroup)}</span></td>
                 <td>${escapeHTML(donor.location)}</td>
-                <td>${escapeHTML(donor.phone)}</td>
-
+                <td>${escapeHTML(donor.phone || "Not provided")}</td>
                 <td>
-                    <span class="status-badge ${escapeHTML(statusClass)}">
+                    <span class="status-badge ${escapeHTML(status.toLowerCase())}">
                         ${escapeHTML(status)}
                     </span>
                 </td>
-
-                <td>
-                    <div class="action-buttons">
-                        ${actionButtons}
-                    </div>
-                </td>
+                <td><div class="action-buttons">${actionButtons}</div></td>
             </tr>
         `;
     }).join("");
 }
 
-// Load blood requests from MySQL
-async function loadRequests() {
-    requestStatus.textContent = "Loading blood requests...";
-
-    try {
-        const response = await fetch(REQUEST_API_URL);
-
-        if (!response.ok) {
-            throw new Error("Could not load blood requests.");
-        }
-
-        const data = await response.json();
-
-        allRequests = data.requests || [];
-
-        renderRequests();
-
-        requestStatus.textContent =
-            "Successfully loaded blood requests from MySQL.";
-
-    } catch (error) {
-        requestStatus.textContent = error.message;
-        console.error("Blood request error:", error);
-    }
-}
-
-// Render blood requests
 function renderRequests() {
     if (allRequests.length === 0) {
         requestTable.innerHTML = "";
@@ -222,121 +177,79 @@ function renderRequests() {
     requestTable.innerHTML = allRequests.map(request => {
         const status = request.status || "Pending";
 
-        const date = request.createdAt
-            ? new Date(request.createdAt).toLocaleString()
+        const date = request.createdAt?.toDate
+            ? request.createdAt.toDate().toLocaleString()
             : "Not available";
 
         return `
             <tr>
                 <td>${escapeHTML(request.requesterName)}</td>
-
-                <td>
-                    <span class="blood-badge">
-                        ${escapeHTML(request.bloodGroup)}
-                    </span>
-                </td>
-
+                <td><span class="blood-badge">${escapeHTML(request.bloodGroup)}</span></td>
                 <td>${escapeHTML(request.location)}</td>
-
                 <td>${escapeHTML(request.units)}</td>
-
                 <td>${escapeHTML(request.message || "No message")}</td>
-
                 <td>
                     <span class="status-badge ${escapeHTML(status.toLowerCase())}">
                         ${escapeHTML(status)}
                     </span>
                 </td>
-
                 <td>${escapeHTML(date)}</td>
             </tr>
         `;
     }).join("");
 }
 
-// Handle donor approval and deactivation
 donorTable.addEventListener("click", async event => {
     const button = event.target.closest("button[data-status]");
-
     if (!button) return;
 
     const donorId = button.dataset.id;
     const newStatus = button.dataset.status;
 
-    const actionName = newStatus === "Approved"
-        ? "approve/reactivate"
-        : "deactivate";
-
-    const confirmed = confirm(
-        `Are you sure you want to ${actionName} this donor?`
-    );
-
-    if (!confirmed) return;
+    if (!confirm(`Are you sure you want to change this donor's status to ${newStatus}?`)) {
+        return;
+    }
 
     button.disabled = true;
     statusMessage.textContent = "Updating donor status...";
 
     try {
-        const response = await fetch(
-            `/api/donors/admin/${donorId}/status`,
-            {
-                method: "PATCH",
-                headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    status: newStatus
-                })
-            }
-        );
-
-        const result = await response.json();
-
-        if (!response.ok) {
-            throw new Error(result.message || "Unable to update donor.");
-        }
+        await updateDoc(doc(db, "donors", donorId), {
+            status: newStatus
+        });
 
         await loadDashboard();
-
-        statusMessage.textContent = result.message;
+        statusMessage.textContent = "Donor status updated successfully.";
 
     } catch (error) {
         statusMessage.textContent = error.message;
-        console.error("Donor update error:", error);
-
+        console.error(error);
         button.disabled = false;
     }
 });
 
-// Search and filter
 searchInput.addEventListener("input", renderDonors);
 bloodFilter.addEventListener("change", renderDonors);
-
-// Refresh dashboard
 refreshBtn.addEventListener("click", loadDashboard);
 
-// Admin logout
 const logoutBtn = document.getElementById("logoutBtn");
 
 logoutBtn.addEventListener("click", async () => {
     try {
-        const response = await fetch("/api/admin/logout", {
-            method: "POST",
-            credentials: "same-origin"
-        });
-
-        const result = await response.json();
-
-        if (!response.ok) {
-            throw new Error(result.message || "Logout failed.");
-        }
-
-        window.location.replace("/admin-login.html");
-
+        await adminLogout();
+        window.location.replace("admin-login.html");
     } catch (error) {
-        alert(error.message);
+        alert("Logout failed: " + error.message);
     }
 });
 
-// Load dashboard when page opens
-loadDashboard();
+const ADMIN_UID = "O8jZDBXlogNson8JxNRMR1siZJr2";
+
+onAuthStateChanged(auth, user => {
+    if (!user || user.uid !== ADMIN_UID) {
+        window.location.replace("admin-login.html");
+        return;
+    }
+
+    loadDashboard();
+});

@@ -1,7 +1,16 @@
 
-const API_URL = "http://localhost:5000/api";
+import { db } from "./firebase-config.js";
 
-// Get HTML elements
+import {
+    collection,
+    getDocs,
+    addDoc,
+    query,
+    where,
+    serverTimestamp
+} from "https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js";
+
+// HTML elements
 const grid = document.getElementById("donorGrid");
 const count = document.getElementById("resultCount");
 const empty = document.getElementById("emptyState");
@@ -13,10 +22,20 @@ const searchBtn = document.getElementById("searchBtn");
 const donorForm = document.getElementById("donorForm");
 const formMessage = document.getElementById("formMessage");
 
-// Generate initials from donor name
+let allDonors = [];
+
+function escapeHTML(value) {
+    return String(value ?? "").replace(/[&<>"']/g, character => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+    })[character]);
+}
+
 function getInitials(name) {
-    return name
-        .trim()
+    return name.trim()
         .split(/\s+/)
         .slice(0, 2)
         .map(word => word[0])
@@ -24,9 +43,8 @@ function getInitials(name) {
         .toUpperCase();
 }
 
-// Display donors on the website
+// Display donors
 function displayDonors(donors) {
-
     if (!donors || donors.length === 0) {
         grid.innerHTML = "";
         count.textContent = "0 donors found";
@@ -36,232 +54,156 @@ function displayDonors(donors) {
 
     empty.hidden = true;
 
-    grid.innerHTML = donors.map(donor => {
-
-        const initials = getInitials(donor.name);
-
-        return `
-            <article class="donor-card">
-
-                <div class="donor-head">
-                    <div class="donor-avatar">
-                        ${initials}
-                    </div>
-
-                    <span class="blood-pill">
-                        ${donor.bloodGroup}
-                    </span>
+    grid.innerHTML = donors.map(donor => `
+        <article class="donor-card">
+            <div class="donor-head">
+                <div class="donor-avatar">
+                    ${escapeHTML(getInitials(donor.name || ""))}
                 </div>
+                <span class="blood-pill">
+                    ${escapeHTML(donor.bloodGroup)}
+                </span>
+            </div>
 
-                <h3>${donor.name}</h3>
+            <h3>${escapeHTML(donor.name)}</h3>
 
-                <p class="place">
-                    ${donor.location}
-                </p>
+            <p class="place">${escapeHTML(donor.location)}</p>
 
-                <div class="donor-meta">
-                    <span>● Listed donor</span>
-                    <span>BloodConnect</span>
-                </div>
-
-            </article>
-        `;
-
-    }).join("");
+            <div class="donor-meta">
+                <span>● Listed donor</span>
+                <span>BloodConnect</span>
+            </div>
+        </article>
+    `).join("");
 
     count.textContent =
         `${donors.length} donor${donors.length === 1 ? "" : "s"} found`;
 }
 
-// Fetch donors from backend
+// Load approved donors from Firestore
 async function loadDonors() {
-
     try {
-
         grid.innerHTML = "<p>Loading donors...</p>";
 
-        const response = await fetch(`${API_URL}/donors`);
+        const donorsQuery = query(
+            collection(db, "donors"),
+            where("status", "==", "Approved")
+        );
 
-        if (!response.ok) {
-            throw new Error("Unable to load donors.");
-        }
+        const snapshot = await getDocs(donorsQuery);
 
-        const data = await response.json();
+        allDonors = snapshot.docs.map(item => ({
+            id: item.id,
+            ...item.data()
+        }));
 
-        displayDonors(data.donors);
+        searchDonors();
 
     } catch (error) {
-
         grid.innerHTML = "";
-
         count.textContent = "Connection failed";
-
         empty.hidden = false;
-        empty.textContent =
-            "Cannot connect to the backend. Please start your server.";
+        empty.textContent = "Unable to load donors. Please try again.";
 
         console.error("Donor loading error:", error);
     }
 }
 
 // Search donors
-async function searchDonors() {
-
+function searchDonors() {
     const bloodGroup = bloodFilter.value;
-    const location = locationFilter.value.trim();
+    const location = locationFilter.value.trim().toLowerCase();
 
-    const params = new URLSearchParams();
+    const filteredDonors = allDonors.filter(donor => {
+        const matchesBlood =
+            !bloodGroup || donor.bloodGroup === bloodGroup;
 
-    if (bloodGroup) {
-        params.append("bloodGroup", bloodGroup);
-    }
+        const matchesLocation =
+            !location ||
+            String(donor.location || "").toLowerCase().includes(location);
 
-    if (location) {
-        params.append("location", location);
-    }
+        return matchesBlood && matchesLocation;
+    });
 
-    try {
-
-        grid.innerHTML = "<p>Searching donors...</p>";
-
-        const response = await fetch(
-            `${API_URL}/donors/search?${params.toString()}`
-        );
-
-        if (!response.ok) {
-            throw new Error("Search failed.");
-        }
-
-        const data = await response.json();
-
-        displayDonors(data.donors);
-
-    } catch (error) {
-
-        grid.innerHTML = "";
-        count.textContent = "Search failed";
-
-        empty.hidden = false;
-        empty.textContent =
-            "Unable to search donors. Check your backend connection.";
-
-        console.error("Search error:", error);
-    }
+    displayDonors(filteredDonors);
 }
 
-// Search button
 searchBtn.addEventListener("click", searchDonors);
-
-// Search when filters change
 bloodFilter.addEventListener("change", searchDonors);
-
 locationFilter.addEventListener("input", searchDonors);
 
-// Register a new donor
-donorForm.addEventListener("submit", async (event) => {
-
+// Donor registration
+donorForm.addEventListener("submit", async event => {
     event.preventDefault();
 
     const formData = new FormData(donorForm);
 
     const donorData = {
-        name: formData.get("name").trim(),
+        name: String(formData.get("name") || "").trim(),
         bloodGroup: formData.get("blood"),
-        location: formData.get("location").trim(),
-        phone: formData.get("phone").trim()
+        location: String(formData.get("location") || "").trim(),
+        status: "Pending",
+        availability: "Not confirmed"
     };
 
     formMessage.textContent = "Registering donor...";
-    
+    formMessage.style.color = "#555";
+
     try {
-
-        const response = await fetch(`${API_URL}/donors`, {
-
-            method: "POST",
-
-            headers: {
-                "Content-Type": "application/json"
-            },
-
-            body: JSON.stringify(donorData)
-
-        });
-
-        const result = await response.json();
-
-        if (!response.ok) {
-            throw new Error(result.message || "Registration failed.");
+        if (!donorData.name || !donorData.bloodGroup || !donorData.location) {
+            throw new Error("Please complete all required fields.");
         }
 
+        await addDoc(collection(db, "donors"), donorData);
+
         formMessage.textContent =
-            "Donor registered successfully!";
+            "Donor registration submitted! Awaiting admin approval.";
 
         formMessage.style.color = "green";
 
         donorForm.reset();
 
-        // Refresh donor directory
-        await loadDonors();
-
     } catch (error) {
-
-        formMessage.textContent =
-            error.message || "Unable to register donor.";
-
+        formMessage.textContent = error.message;
         formMessage.style.color = "red";
-
         console.error("Registration error:", error);
     }
-
 });
 
-// Load donors when website opens
-loadDonors();
-
-
-// Blood Request Form
+// Blood request form
 const bloodRequestForm = document.getElementById("bloodRequestForm");
 const requestMessage = document.getElementById("requestMessage");
 
-// Submit blood request
-bloodRequestForm.addEventListener("submit", async (event) => {
-
+bloodRequestForm.addEventListener("submit", async event => {
     event.preventDefault();
 
     const formData = new FormData(bloodRequestForm);
 
     const requestData = {
-        requesterName: formData.get("requesterName").trim(),
+        requesterName: String(formData.get("requesterName") || "").trim(),
         bloodGroup: formData.get("bloodGroup"),
-        location: formData.get("location").trim(),
+        location: String(formData.get("location") || "").trim(),
         units: Number(formData.get("units")),
-        message: formData.get("message").trim()
+        message: String(formData.get("message") || "").trim(),
+        status: "Pending",
+        createdAt: serverTimestamp()
     };
 
     requestMessage.textContent = "Submitting your request...";
     requestMessage.style.color = "#555";
 
     try {
-
-        const response = await fetch(`${API_URL}/requests`, {
-
-            method: "POST",
-
-            headers: {
-                "Content-Type": "application/json"
-            },
-
-            body: JSON.stringify(requestData)
-
-        });
-
-        const result = await response.json();
-
-        if (!response.ok) {
-            throw new Error(
-                result.message || "Unable to submit request."
-            );
+        if (
+            !requestData.requesterName ||
+            !requestData.bloodGroup ||
+            !requestData.location ||
+            !Number.isInteger(requestData.units) ||
+            requestData.units < 1
+        ) {
+            throw new Error("Please enter valid request details.");
         }
+
+        await addDoc(collection(db, "blood_requests"), requestData);
 
         requestMessage.textContent =
             "✓ Blood request submitted successfully!";
@@ -271,15 +213,11 @@ bloodRequestForm.addEventListener("submit", async (event) => {
         bloodRequestForm.reset();
 
     } catch (error) {
-
-        requestMessage.textContent =
-            error.message || "Something went wrong.";
-
+        requestMessage.textContent = error.message;
         requestMessage.style.color = "red";
-
         console.error("Blood request error:", error);
-
     }
-
 });
 
+// Load donors when website opens
+loadDonors();
